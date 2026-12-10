@@ -3,18 +3,20 @@
 import tkinter as tk
 from tkinter import ttk
 from tkinter import messagebox
+from datetime import datetime
+from tkinter import filedialog
 
 import rules as rules
 
-# characters are given out in the order players joined, each starting in their Clue-Less hallway
-CHARACTERS = [
-    {"character": "Miss Scarlet", "color": "#e53e3e", "location": "Hallway 2"},
-    {"character": "Col. Mustard", "color": "#dd6b20", "location": "Hallway 5"},
-    {"character": "Mrs. White", "color": "#edf2f7", "location": "Hallway 12"},
-    {"character": "Mr. Green", "color": "#38a169", "location": "Hallway 11"},
-    {"character": "Mrs. Peacock", "color": "#3182ce", "location": "Hallway 8"},
-    {"character": "Prof. Plum", "color": "#805ad5", "location": "Hallway 3"},
-]
+# pawn color for each character; characters and starting locations come from the server
+CHARACTER_COLORS = {
+    "Miss Scarlet": "#e53e3e",
+    "Col. Mustard": "#dd6b20",
+    "Mrs. White": "#edf2f7",
+    "Mr. Green": "#38a169",
+    "Mrs. Peacock": "#3182ce",
+    "Prof. Plum": "#805ad5",
+}
 
 
 class ClueGameGUI:
@@ -68,20 +70,36 @@ class ClueGameGUI:
                 for r in range(0, len(cls.MANSION_MAP), 2)
                 for c in range(0, len(cls.MANSION_MAP[0]), 2)}
 
-    def __init__(self, root, client, lobby_players, my_id):
+    def __init__(self, root, client, game_state, my_id, my_cards):
+        """game_state is the data of the server's GAME_STARTED message."""
         self.root = root
         self.client = client
         self.my_id = my_id
+        self.my_cards = my_cards
 
-        # Game State Variables (one entry per player in the game, in the order they joined)
-        self.current_turn_index = 0
+        # Game State Variables (one entry per player in the game, in turn order)
         self.players_data = []
-        for i, player in enumerate(lobby_players[:len(CHARACTERS)]):
-            info = dict(CHARACTERS[i])
-            info["name"] = player["name"]
-            info["id"] = player["id"]
-            info["active"] = True
-            self.players_data.append(info)
+        for player in game_state["players"]:
+            self.players_data.append({
+                "id": player["playerId"],
+                "name": player["name"],
+                "character": player["character"],
+                "color": CHARACTER_COLORS.get(player["character"], "#a0aec0"),
+                "location": player["location"],
+                "active": not player["eliminated"],
+            })
+        # characters nobody plays: still drawn on the board, moved only by suggestions
+        self.unplayed = [
+            {
+                "character": info["character"],
+                "color": CHARACTER_COLORS.get(info["character"], "#a0aec0"),
+                "location": info["location"],
+            }
+            for info in game_state["characters"]
+            if info["playerId"] is None
+        ]
+        self.current_turn_index = 0
+        self.set_current_player(game_state["currentPlayerId"])
 
         me = self.find_player(my_id)
         self.root.title(f"Clue-Less - {me['name']} ({me['character']})")
@@ -99,6 +117,7 @@ class ClueGameGUI:
         self.rooms = self.build_rooms()
 
         # Turn state
+        self.game_over = False
         self.has_moved = False
         self.reachable = set()
 
@@ -136,11 +155,17 @@ class ClueGameGUI:
         self.notepad_frame = ttk.LabelFrame(self.right_frame, text=" Detective Notebook ", padding=10) # Notebook panel
         self.notepad_frame.grid(row=1, column=0, sticky="nsew")
         self.create_notepad()
+        #adding to UI for players to see their hand
+        self.right_frame.rowconfigure(2, weight=0)
+        self.hand_frame = ttk.LabelFrame(self.right_frame, text="Your Cards", padding=10)
+        self.hand_frame.grid(row=2, column=0, sticky="nsew", pady=(10, 0))
+        self.create_hand_panel()
 
         # Initial layout rendering and starting msg
         self.update_character_tokens()
         self.log_message(f"Game started! You are {me['character']}.")
-        self.start_turn()
+        self.log_message("Your cards: " + (", ".join(self.my_cards) or "none"))
+        # the server's TURN_STARTED message (sent right after GAME_STARTED) begins the first turn
 
     # --- PLAYER HELPERS ---
     def find_player(self, player_id):
@@ -149,11 +174,32 @@ class ClueGameGUI:
                 return player
         return None
 
+    def set_current_player(self, player_id):
+        player = self.find_player(player_id)
+        if player is not None:
+            self.current_turn_index = self.players_data.index(player)
+
     def current_player(self):
         return self.players_data[self.current_turn_index]
 
     def is_my_turn(self):
         return self.current_player()["id"] == self.my_id
+
+    def am_eliminated(self):
+        return not self.find_player(self.my_id)["active"]
+
+    def can_act(self):
+        """True if this player may take a turn action now; otherwise logs why not."""
+        if self.game_over:
+            self.log_message("The game is over.")
+            return False
+        if self.am_eliminated():
+            self.log_message("You have been eliminated. You can still disprove suggestions.")
+            return False
+        if not self.is_my_turn():
+            self.log_message("It's not your turn.")
+            return False
+        return True
 
     #Initial game setup and layout
     def create_players_panel(self):
@@ -177,6 +223,23 @@ class ClueGameGUI:
                                             font=("Arial", 8), fg="#4a5568", bg="#f7fafc", anchor="w")
             player["loc_widget"].pack(fill="x")
 
+        for token in self.unplayed:
+            p_card = tk.Frame(self.players_frame, bd=1, relief="groove", bg="#edf2f7")
+            p_card.pack(fill="x", pady=4, ipady=3)
+
+            canvas = tk.Canvas(p_card, width=14, height=14, bg="#edf2f7", highlightthickness=0)
+            canvas.pack(side="left", padx=6)
+            canvas.create_rectangle(1, 1, 13, 13, fill=token["color"], outline="#a0aec0")
+
+            details_frame = tk.Frame(p_card, bg="#edf2f7")
+            details_frame.pack(side="left", fill="both", expand=True)
+
+            tk.Label(details_frame, text=f"{token['character']} (not in play)",
+                     font=("Arial", 8), fg="#718096", bg="#edf2f7", anchor="w").pack(fill="x")
+            token["loc_widget"] = tk.Label(details_frame, text=f"Location: {token['location']}",
+                                           font=("Arial", 8), fg="#a0aec0", bg="#edf2f7", anchor="w")
+            token["loc_widget"].pack(fill="x")
+
     #Players panel
     def create_status_log(self):
         self.log_text = tk.Text(self.log_frame, wrap="word", state="disabled",
@@ -194,21 +257,62 @@ class ClueGameGUI:
         self.log_text.configure(state="disabled")
         self.log_text.see("end")
 
+    #Exporting game log as text file, will call later at game over
+    def export_log(self):        
+        default_name = f"clue_log_{datetime.now():%Y%m%d_%H%M%S}.txt"
+        path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            initialfile=default_name,
+            filetypes=[("Text files", "*.txt")],
+        )
+        if not path:
+            return  # player cancelled
+        text = self.log_text.get("1.0", "end-1c")
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except OSError as exc:
+            messagebox.showerror("Export failed", str(exc))
+        else:
+            self.log_message(f"Game log saved to {path}")
+
     #Action buttons panel
     def create_actions_panel(self):
         self.actions_frame.columnconfigure(0, weight=1)
         self.actions_frame.columnconfigure(1, weight=1)
 
-        suggestion_btn = ttk.Button(self.actions_frame, text="Make Suggestion",
-                                    command=self.action_make_suggestion)
-        suggestion_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2), pady=2)
+        self.suggestion_btn = ttk.Button(self.actions_frame, text="Make Suggestion",
+                                         command=self.action_make_suggestion)
+        self.suggestion_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2), pady=2)
 
-        accusation_btn = ttk.Button(self.actions_frame, text="Make Accusation",
-                                    command=self.action_make_accusation)
-        accusation_btn.grid(row=0, column=1, sticky="ew", padx=(2, 0), pady=2)
+        self.accusation_btn = ttk.Button(self.actions_frame, text="Make Accusation",
+                                         command=self.action_make_accusation)
+        self.accusation_btn.grid(row=0, column=1, sticky="ew", padx=(2, 0), pady=2)
 
         self.end_btn = ttk.Button(self.actions_frame, text="⏭ End Turn", command=self.end_turn)
         self.end_btn.grid(row=1, column=0, columnspan=2, sticky="ew", pady=2)
+
+    def disable_turn_controls(self):
+        """An eliminated player keeps watching (and disproving) but can't take turns."""
+        for button in (self.suggestion_btn, self.accusation_btn, self.end_btn):
+            button.state(["disabled"])
+        self.reachable = set()
+        self.set_highlights(set())
+
+    #added in method to turn off controls for lost connection
+    def disable_turn_controls(self):
+        for button in (self.suggestion_btn, self.accusation_btn, self.end_btn):
+            button.state(["disabled"])
+        self.reachable = set()
+        self.set_highlights(set())
+
+    #adding in method for connection loss
+    def connection_lost(self):
+        if self.game_over: 
+            return
+        self.disable_turn_controls()
+        self.log_message("Connection lost. You can no longer take turns.")
+        messagebox.showwarning("Connection lost", "You have lost connection to the server.")
 
     # --- TURN & MOVEMENT HELPERS ---
     def legal_moves(self, player):
@@ -240,32 +344,16 @@ class ClueGameGUI:
         else:
             self.log_message("Your turn! You are boxed in and can't move.")
 
-    def next_turn(self, player_id):
-        """Turn passes to the next active player after the one who ended their turn
-        (every board does this when the server announces END_TURN, so all boards stay in sync)."""
-        player = self.find_player(player_id)
-        if player is not None:
-            self.current_turn_index = self.players_data.index(player)
-
-        for _ in range(len(self.players_data)):
-            self.current_turn_index = (self.current_turn_index + 1) % len(self.players_data)
-            if self.current_player()["active"]:
-                break
-
-        self.start_turn()
-
     # --- BUTTON COMMAND HOOKS (each sends a message to the server) ---
     def end_turn(self):
-        if not self.is_my_turn():
-            self.log_message("It's not your turn.")
+        if not self.can_act():
             return
         self.reachable = set()
         self.set_highlights(set())
         self.client.send("END_TURN")
 
     def action_make_suggestion(self):
-        if not self.is_my_turn():
-            self.log_message("It's not your turn.")
+        if not self.can_act():
             return
         active_player = self.current_player()
         if active_player["location"] not in self.rooms:
@@ -279,8 +367,7 @@ class ClueGameGUI:
         self.client.send("SUGGESTION", room=active_player["location"], suspect=suspect, weapon=weapon) # Send the suggestion to the server
 
     def action_make_accusation(self):
-        if not self.is_my_turn():
-            self.log_message("It's not your turn.")
+        if not self.can_act():
             return
         suspect = self.picks["Suspects"].get()
         weapon = self.picks["Weapons"].get()
@@ -293,8 +380,7 @@ class ClueGameGUI:
         self.client.send("ACCUSATION", suspect=suspect, weapon=weapon, room=room)
 
     def on_space_click(self, space_name):
-        if not self.is_my_turn():
-            self.log_message("It's not your turn.")
+        if not self.can_act():
             return
         active_player = self.current_player()
         if self.has_moved:
@@ -311,42 +397,151 @@ class ClueGameGUI:
         self.client.send("MOVE_REQUEST", destination=space_name)
 
     # --- MESSAGES FROM THE SERVER ---
+    def apply_state(self, state):
+        """Sync every pawn with the server's public game state."""
+        for info in state["players"]:
+            player = self.find_player(info["playerId"])
+            if player is None:
+                continue
+            player["location"] = info["location"]
+            player["loc_widget"].config(text=f"Location: {player['location']}")
+            if info["eliminated"] and player["active"]:
+                player["active"] = False
+                player["name_widget"].config(fg="#a0aec0")
+        locations = {info["character"]: info["location"] for info in state["characters"]}
+        for token in self.unplayed:
+            token["location"] = locations.get(token["character"], token["location"])
+            token["loc_widget"].config(text=f"Location: {token['location']}")
+        self.update_character_tokens()
+
+    def describe(self, player):
+        return f"{player['name']} ({player['character']})"
+
     def handle_message(self, message):
-        if message["type"] == "GAME_UPDATE":
-            player = self.find_player(message.get("player_id"))
+        message_type = message["type"]
+        data = message["data"]
+
+        if message_type == "GAME_UPDATE":
+            player = self.find_player(data.get("playerId"))
             if player is None:
                 return
-            who = f"{player['name']} ({player['character']})"
+            who = self.describe(player)
+            self.apply_state(data["state"])
 
-            if message["event"] == "PLAYER_MOVED":
-                player["location"] = message["destination"]
-                player["loc_widget"].config(text=f"📍 Location: {player['location']}")
-                self.update_character_tokens()
-                self.log_message(f"{who} moved to {player['location']}.")
+            if data["event"] == "CHARACTER_MOVED":
+                self.log_message(f"{who} moved from {data['from']} to {data['to']}.")
 
-            elif message["event"] == "SUGGESTION":
-                self.log_message(f"{who} made a suggestion in the {message['room']}.")
+            elif data["event"] == "SUGGESTION":
+                self.log_message(f"{who} suggests {data['suspect']} with the "
+                                 f"{data['weapon']} in the {data['room']}.")
 
-            elif message["event"] == "ACCUSATION":
-                self.log_message(f"⚠️ {who} made an accusation!")
+        elif message_type == "TURN_STARTED":
+            self.set_current_player(data["playerId"])
+            self.start_turn()
 
-            elif message["event"] == "END_TURN":
-                self.log_message(f"{who} ended their turn.")
-                self.next_turn(player["id"])
+        elif message_type == "TURN_ENDED":
+            player = self.find_player(data["playerId"])
+            if player is not None:
+                self.log_message(f"{self.describe(player)} ended their turn.")
 
-        elif message["type"] == "PLAYER_DISCONNECTED":
-            player = self.find_player(message["player_id"])
+        elif message_type == "PLAYER_ELIMINATED":
+            player = self.find_player(data["playerId"])
             if player is None:
                 return
             player["active"] = False
             player["name_widget"].config(fg="#a0aec0")
-            self.log_message(f"{player['name']} ({player['character']}) left the game.")
-            # if it was their turn, pass the turn along
-            if self.current_player() is player:
-                self.next_turn(player["id"])
+            self.log_message(f"❌ {self.describe(player)} made a wrong accusation and is eliminated.")
+            if player["id"] == self.my_id:
+                self.disable_turn_controls()
+                self.log_message("You can no longer move, suggest or accuse, "
+                                 "but you must still disprove other players' suggestions.")
 
-        elif message["type"] == "ERROR":
-            self.log_message(f"Server error: {message['message']}")
+        elif message_type == "PLAYER_DISCONNECTED":
+            player = self.find_player(data["playerId"])
+            if player is not None:
+                self.log_message(f"⚠️ {self.describe(player)} has disconnected. Their turns will be skipped.")
+
+        elif message_type == "GAME_WON":
+            player = self.find_player(data["playerId"])
+            who = self.describe(player) if player else data["name"]
+            if data.get("reason") == "last_player":
+                result = f"{who} is the last player left and wins!"
+            else:
+                result = f"{who} solved the case and wins!"
+            case = data["caseFile"]
+            answer = f"It was {case['suspect']} with the {case['weapon']} in the {case['room']}."
+
+            self.game_over = True
+            self.disable_turn_controls()
+            self.log_message(f"🏆 {result}")
+            self.log_message(f"📁 {answer}")
+            messagebox.showinfo("Game Over", f"{result}\n\n{answer}")
+            if messagebox.askyesno("Game Over", "Do you want to save the game Log as a .txt file?"):
+                self.export_log()
+
+        elif message_type == "DISPROVE_REQUEST":
+            suggester = self.find_player(data["suggesterId"])
+            who = self.describe(suggester) if suggester else data["suggesterName"]
+            self.log_message(f"You can disprove {who}'s suggestion. Choose a card to show them.")
+            self.ask_disprove_card(who, data)
+
+        elif message_type == "CARD_SHOWN":
+            disprover = self.find_player(data["disproverId"])
+            who = self.describe(disprover) if disprover else data["disproverName"]
+            self.log_message(f"🔍 {who} showed you: {data['card']}")
+            messagebox.showinfo("Suggestion Disproved", f"{who} showed you the card:\n\n{data['card']}")
+
+        #Sending message to Eliminated player with the case file
+        elif message_type == "CASE_FILE":
+            case = data["caseFile"]
+            answer = f"It was {case['suspect']} with the {case['weapon']} in the {case['room']}."
+            self.log_message(f"📁 Secret Case File: {answer} Only you can see this." )
+            messagebox.showinfo("Case File (secret)", 
+                                f"You were wrong, but here is the answer:\n\n{answer}\n\n"
+                                "Keep it to yourself and keep disproving suggestions.")
+            
+        elif message_type == "SUGGESTION_DISPROVED":
+            suggester = self.find_player(data["suggesterId"])
+            disprover = self.find_player(data["disproverId"])
+            suggester_text = f"{self.describe(suggester)}'s" if suggester else "the"
+            disprover_text = self.describe(disprover) if disprover else data["disproverName"]
+            self.log_message(f"{disprover_text} disproved {suggester_text} suggestion.")
+
+        elif message_type == "SUGGESTION_NOT_DISPROVED":
+            suggester = self.find_player(data["suggesterId"])
+            who = f"{self.describe(suggester)}'s" if suggester else "the"
+            self.log_message(f"Nobody could disprove {who} suggestion of {data['suspect']} "
+                             f"with the {data['weapon']} in the {data['room']}.")
+
+        elif message_type == "ERROR":
+            self.log_message(f"Server error: {data['message']}")
+
+    def ask_disprove_card(self, suggester, request):
+        """Pop-up where this player picks which matching card to show the suggester.
+        It can't be dismissed without choosing: the game waits on this answer."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Disprove the Suggestion")
+        dialog.transient(self.root)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.disprove_dialog = dialog
+
+        ttk.Label(dialog, padding=(15, 12, 15, 4), wraplength=320,
+                  text=f"{suggester} suggests {request['suspect']} with the {request['weapon']} "
+                       f"in the {request['room']}.").pack()
+        ttk.Label(dialog, padding=(15, 0, 15, 8),
+                  text="Choose one card to show (only they will see it):").pack()
+
+        choice = tk.StringVar(value=request["cards"][0])
+        for card in request["cards"]:
+            ttk.Radiobutton(dialog, text=card, variable=choice, value=card).pack(anchor="w", padx=30)
+
+        def show_card():
+            self.client.send("DISPROVE_RESPONSE", card=choice.get())
+            self.log_message(f"You showed {choice.get()} to {suggester}.")
+            self.disprove_dialog = None
+            dialog.destroy()
+
+        ttk.Button(dialog, text="Show Card", command=show_card).pack(pady=12)
 
     def create_board(self):
         rows, cols = len(self.MANSION_MAP), len(self.MANSION_MAP[0])
@@ -396,7 +591,7 @@ class ClueGameGUI:
             for child in token_area.winfo_children():
                 child.destroy()
 
-        for player in self.players_data:
+        for player in self.players_data + self.unplayed:
             loc = player["location"]
             if loc in self.board_tiles:
                 parent_area = self.board_tiles[loc]
@@ -461,3 +656,27 @@ class ClueGameGUI:
         add_section("Suspects", suspects)
         add_section("Weapons", weapons)
         add_section("Rooms", rooms)
+
+    def create_hand_panel(self):
+        for widget in self.hand_frame.winfo_children():
+            widget.destroy()
+        def chip_color(card):
+            if card in rules.SUSPECTS:
+                return "#f56565"  # red for suspects
+            elif card in rules.WEAPONS:
+                return "#48bb78"  # green for weapons
+            elif card in rules.ROOM_CARDS:
+                return "#4299e1"  # blue for rooms
+            return "#e2e8f0"  # default color for unknown cards
+
+        self.hand_frame.columnconfigure(0, weight=1)
+        self.hand_frame.columnconfigure(1, weight=1)
+
+        for i, card in enumerate(sorted(self.my_cards, key=rules.ALL_CARDS.index)):
+            tk.Label(self.hand_frame, text=card, bg=chip_color(card), fg="white", 
+                     font=("Arial", 10, "bold"), padx=5, pady=2).grid(row=i // 2, column=i % 2, sticky="ew", padx=5, pady=2)
+
+        for card in self.my_cards:
+            if card in self.notepad_vars:
+                self.notepad_vars[card].set(True)
+        

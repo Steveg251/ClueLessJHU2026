@@ -1,12 +1,16 @@
 import asyncio
 import json
+import sys
 import websockets
 
 import rules as rules
 from game import Game
+from messages import make_message, parse_message
 from player import Player
 
-HOST = "localhost"
+# Run with: python3 server.py                 only players on this computer can join
+#           python3 server.py <Tailscale IP>  players on your tailnet can join too
+HOST = sys.argv[1] if len(sys.argv) > 1 else "localhost"
 PORT = 8765
 
 game = Game()
@@ -15,7 +19,7 @@ next_player_id = 1
 
 
 def create_message(message_type, data=None):
-    return json.dumps({"type": message_type, "data": data or {}})
+    return make_message(message_type, **(data or {}))
 
 
 async def send_to(player_id, message_type, data=None):
@@ -192,6 +196,71 @@ async def suggestion(player_id, data):
         "state": game.public_state(),
     })
 
+    await start_disproof(player, suspect, weapon, player.location)
+
+
+async def start_disproof(suggester, suspect, weapon, room):
+    disprover, cards = game.start_disproof(suggester, suspect, weapon, room)
+    if disprover is None:
+        await broadcast("SUGGESTION_NOT_DISPROVED", {
+            "suggesterId": suggester.player_id,
+            "suspect": suspect,
+            "weapon": weapon,
+            "room": room,
+        })
+        return
+
+    #This is for a disconnected player
+    if not disprover.connected:
+        await finish_disproof(disprover, cards[0])
+        return
+
+    # only the disprover learns which of their cards match; they choose one to show
+    await send_to(disprover.player_id, "DISPROVE_REQUEST", {
+        "suggesterId": suggester.player_id,
+        "suggesterName": suggester.name,
+        "suspect": suspect,
+        "weapon": weapon,
+        "room": room,
+        "cards": cards,
+    })
+
+async def finish_disproof(player, card):
+    pending = game.pending_disproof
+    game.pending_disproof = None
+    suggester = game.get_player(pending["suggester_id"])
+
+    await send_to(suggester.player_id, "CARD_SHOWN", {
+        "card": card,
+        "disproverId": player.player_id,
+        "disproverName": player.name,
+    })
+    await broadcast("SUGGESTION_DISPROVED", {
+        "suggesterId": suggester.player_id,
+        "disproverId": player.player_id,
+        "disproverName": player.name,
+        "suspect": pending["suspect"],
+        "weapon": pending["weapon"],
+        "room": pending["room"],
+    })
+
+    #if the player whose turn it is has dropped
+    current = game.get_current_player()
+    if not current.connected and not game.over:
+        await pass_turn(current)
+
+async def disprove_response(player_id, data):
+    player = game.get_player(player_id)
+    if not player:
+        return
+
+    card = data.get("card")
+    error = game.disprove_error(player, card)
+    if error:
+        await send_error(player_id, error)
+        return
+
+    await finish_disproof(player, card)
 
 async def accusation(player_id, data):
     player = game.get_player(player_id)
@@ -211,16 +280,37 @@ async def accusation(player_id, data):
         return
 
     if rules.accusation_is_correct(game.case_file, suspect, weapon, room):
-        await broadcast("GAME_WON", {
-            "playerId": player_id,
-            "name": player.name,
-        })
-    else:
-        player.eliminated = True
-        await broadcast("PLAYER_ELIMINATED", {
-            "playerId": player_id,
-            "name": player.name,
-        })
+        await end_game(player, "accusation")
+        return
+
+    player.eliminated = True
+    await broadcast("PLAYER_ELIMINATED", {
+        "playerId": player_id,
+        "name": player.name,
+    })
+    # So the eliminated player can see the case file via private message
+    await send_to(player_id, "CASE_FILE", {"caseFile": game.case_file})
+
+    # if everyone else is out, the last player left wins by default
+    remaining = game.active_players()
+    if len(remaining) == 1:
+        await end_game(remaining[0], "last_player")
+        return
+
+    # an eliminated player can't finish their turn, so it passes straight on
+    await pass_turn(player)
+
+
+async def end_game(winner, reason):
+    """reason is "accusation" (solved the case) or "last_player" (everyone else eliminated).
+    The game is over, so the case file is revealed to everyone."""
+    game.over = True
+    await broadcast("GAME_WON", {
+        "playerId": winner.player_id,
+        "name": winner.name,
+        "reason": reason,
+        "caseFile": game.case_file,
+    })
 
 
 async def end_turn(player_id):
@@ -236,6 +326,11 @@ async def end_turn(player_id):
         await send_error(player_id, error)
         return
 
+    await pass_turn(player)
+
+
+async def pass_turn(player):
+    """Announce the end of player's turn and start the next active player's."""
     await broadcast("TURN_ENDED", {
         "playerId": player.player_id,
         "name": player.name,
@@ -251,13 +346,13 @@ async def end_turn(player_id):
 
 async def process_message(websocket, raw_message):
     try:
-        message = json.loads(raw_message)
-    except json.JSONDecodeError:
-        await websocket.send(create_message("ERROR", {"message": "Invalid JSON."}))
+        message = parse_message(raw_message)
+    except (json.JSONDecodeError, ValueError) as exc:
+        await websocket.send(create_message("ERROR", {"message": f"Invalid message: {exc}"}))
         return
 
-    message_type = message.get("type")
-    data = message.get("data", {})
+    message_type = message["type"]
+    data = message["data"]
     player_id = connections.get(websocket)
 
     if message_type in ("HELLO", "JOIN_GAME"):
@@ -268,6 +363,27 @@ async def process_message(websocket, raw_message):
         await websocket.send(create_message("ERROR", {"message": "Join the game first."}))
         return
 
+    # turn actions only make sense while a game is being played
+    if message_type in ("MOVE_REQUEST", "SUGGESTION", "ACCUSATION", "END_TURN"):
+        if not game.started:
+            await send_error(player_id, "The game has not started.")
+            return
+        if game.over:
+            await send_error(player_id, "The game is over.")
+            return
+
+        # nothing else happens on the turn until the suggestion has been disproved
+        error = game.waiting_on_disproof_error()
+        if error:
+            await send_error(player_id, error)
+            return
+
+        # eliminated players keep only one action: disproving other players' suggestions
+        player = game.get_player(player_id)
+        if player is not None and player.eliminated:
+            await send_error(player_id, "You have been eliminated. You can still disprove suggestions.")
+            return
+
     if message_type == "SELECT_CHARACTER":
         await select_character(player_id, data)
     elif message_type == "START_GAME":
@@ -276,6 +392,8 @@ async def process_message(websocket, raw_message):
         await move_player(player_id, data)
     elif message_type == "SUGGESTION":
         await suggestion(player_id, data)
+    elif message_type == "DISPROVE_RESPONSE":
+        await disprove_response(player_id, data)
     elif message_type == "ACCUSATION":
         await accusation(player_id, data)
     elif message_type == "END_TURN":
@@ -299,11 +417,53 @@ async def handle_client(websocket):
             player = game.get_player(player_id)
             if player:
                 print(f"[SERVER] {player.name} disconnected.")
+                if not game.started:
+                    await leave_lobby(player)
+                else:
+                    await handle_disconnect(player) #added in for disconnects
+
+#adding in handler for disconnecting players
+async def handle_disconnect(player):
+    player.connected = False
+    await broadcast("PLAYER_DISCONNECTED", {"playerId": player.player_id, "name": player.name})
+    if game.over:
+        return
+    #if the disconnected player was being asked to disprove a suggestion, handle that case
+    pending = game.pending_disproof
+    if pending and pending["disprover_id"] == player.player_id:
+        # cancel the pending disproof request
+        await finish_disproof(player, pending["cards"][0])
+    #if it was their turn, end it
+    if game.get_current_player() is player and not player.eliminated:
+        await pass_turn(player)
+    
+
+async def leave_lobby(player):
+    """Before the game starts, a player who disconnects gives up their slot and character."""
+    was_host = player is game.players[0]
+    game.players.remove(player)
+
+    # the next player in line becomes host, and the host always plays Miss Scarlet
+    if was_host and game.players:
+        new_host = game.players[0]
+        new_host.character = "Miss Scarlet"
+        await send_to(new_host.player_id, "WELCOME", {
+            "playerId": new_host.player_id,
+            "name": new_host.name,
+            "character": new_host.character,
+            "host": True,
+        })
+
+    await send_lobby_update()
 
 
 async def main():
     print("CLUE-LESS minimal server")
     print(f"Listening on ws://{HOST}:{PORT}")
+    if HOST == "localhost":
+        print("Players on this computer join with:  python3 lobby.py <your name>")
+    else:
+        print(f"Players join with:  python3 lobby.py <your name> {HOST}")
     async with websockets.serve(handle_client, HOST, PORT):
         await asyncio.Future()
 

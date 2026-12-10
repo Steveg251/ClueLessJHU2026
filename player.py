@@ -6,6 +6,7 @@ class Player:
         self.location = None
         self.cards = []
         self.eliminated = False
+        self.connected = True
 
         # Per-turn state used by Rules_20261114.py.
         self.started_in_hallway = False
