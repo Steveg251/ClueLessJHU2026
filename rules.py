@@ -10,7 +10,6 @@ import random
 
 MIN_PLAYERS = 3
 MAX_PLAYERS = 6
-ELIMINATION_ROOM = "Elimination Room"
 
 #the board 
 MANSION_MAP = [
