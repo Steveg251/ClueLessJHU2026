@@ -146,6 +146,7 @@ class ClueGameGUI:
         self.board_frame = ttk.LabelFrame(root, text=" Tudor Mansion Board ", padding=10) # Game board panel
         self.board_frame.grid(row=0, column=1, sticky="nsew", padx=10, pady=10)
         self.create_board()
+        self.create_elimination_room()
 
         # --- COLUMN 2: DETECTIVE NOTEPAD & ACTION BUTTONS ---
         self.right_frame = ttk.Frame(root, padding=10)
@@ -157,6 +158,7 @@ class ClueGameGUI:
         self.actions_frame = ttk.LabelFrame(self.right_frame, text=" Game Actions ", padding=10) # Action buttons panel
         self.actions_frame.grid(row=0, column=0, sticky="nsew", pady=(0, 10))
         self.create_actions_panel()
+        self.create_chat_panel()
         #Notebook
         self.notepad_frame = ttk.LabelFrame(self.right_frame, text=" Detective Notebook ", padding=10) # Notebook panel
         self.notepad_frame.grid(row=1, column=0, sticky="nsew")
@@ -303,6 +305,90 @@ class ClueGameGUI:
         self.actions_status = ttk.Label(self.actions_frame, foreground="#4a5568",
                                         wraplength=260, justify="left")
         self.actions_status.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        self.chat_btn = ttk.Button(self.actions_frame, text="Player Messaging",
+                                   command=self.open_chat)
+        self.chat_btn.grid(row=3, column=0, columnspan=2, sticky="ew", pady=5)
+
+    def create_chat_panel(self):
+        self.chat_window = tk.Toplevel(self.root)
+        self.chat_window.title("Player Messaging")
+        self.chat_window.geometry("450x400")
+        self.chat_window.protocol("WM_DELETE_WINDOW", self.chat_window.withdraw)
+
+        history_frame = ttk.Frame(self.chat_window)
+        history_frame.pack(fill="both", expand=True, padx=10, pady=10)
+        self.chat_history = tk.Text(history_frame, wrap="word", state="disabled",
+                                    bg="#1a202c", fg="#e2e8f0", font=("Arial", 11))
+        scrollbar = ttk.Scrollbar(history_frame, orient="vertical",
+                                  command=self.chat_history.yview)
+        self.chat_history.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.chat_history.pack(side="left", fill="both", expand=True)
+
+        recipient_frame = ttk.Frame(self.chat_window)
+        recipient_frame.pack(fill="x", padx=10, pady=5)
+        ttk.Label(recipient_frame, text="Send to:").pack(side="left", padx=5)
+        self.chat_recipients = {"Everyone": None}
+        for player in self.players_data:
+            if player["id"] != self.my_id:
+                label = f"{player['name']} ({player['character']})"
+                self.chat_recipients[label] = player["id"]
+        self.chat_recipient = ttk.Combobox(recipient_frame,
+                                           values=list(self.chat_recipients),
+                                           state="readonly")
+        self.chat_recipient.set("Everyone")
+        self.chat_recipient.pack(side="left", fill="x", expand=True)
+
+        input_frame = ttk.Frame(self.chat_window)
+        input_frame.pack(fill="x", padx=10, pady=10)
+        self.chat_entry = ttk.Entry(input_frame)
+        self.chat_entry.pack(side="left", fill="x", expand=True)
+        self.chat_entry.bind("<Return>", self.send_chat_message)
+        self.chat_send_btn = ttk.Button(input_frame, text="Send",
+                                        command=self.send_chat_message)
+        self.chat_send_btn.pack(side="right", padx=5)
+        self.chat_window.withdraw()
+
+    def open_chat(self):
+        self.chat_window.deiconify()
+        self.chat_window.lift()
+        self.chat_entry.focus_set()
+
+    def send_chat_message(self, event=None):
+        text = self.chat_entry.get().strip()
+        if not text:
+            return
+        if len(text) > 500:
+            messagebox.showerror("Messaging", "Messages cannot exceed 500 characters.")
+            return
+        recipient_id = self.chat_recipients[self.chat_recipient.get()]
+        try:
+            self.client.send("CHAT_MESSAGE", recipientId=recipient_id, text=text)
+        except RuntimeError as exc:
+            messagebox.showerror("Messaging", str(exc))
+            return
+        self.chat_entry.delete(0, "end")
+
+    def receive_chat_message(self, data):
+        timestamp = datetime.now().strftime("%H:%M")
+        sender = ("You" if data["senderId"] == self.my_id else
+                  f"{data['senderName']} ({data['senderCharacter']})")
+        if data["private"]:
+            if data["senderId"] == self.my_id:
+                prefix = f"[Private to {data['recipientName']}]"
+            else:
+                prefix = f"[Private from {sender}]"
+        else:
+            prefix = f"[Everyone] {sender}"
+        message = f"[{timestamp}] {prefix}: {data['text']}\n"
+        self.chat_history.configure(state="normal")
+        self.chat_history.insert("end", message)
+        self.chat_history.configure(state="disabled")
+        self.chat_history.see("end")
+        if (self.chat_window.state() == "withdrawn"
+                and data["senderId"] != self.my_id):
+            self.log_message(f"New chat message from {sender}.")
 
     def available_actions(self):
         """The turn actions this player may take right now: a subset of
@@ -529,6 +615,9 @@ class ClueGameGUI:
                 return
             player["active"] = False
             player["name_widget"].config(fg="#a0aec0")
+            if "state" in data:
+                self.apply_state(data["state"])
+                self.log_message(f"{self.describe(player)} moved to {data['to']}.")
             self.log_message(f"❌ {self.describe(player)} made a wrong accusation and is eliminated.")
             if player["id"] == self.my_id:
                 self.disable_turn_controls()
@@ -590,6 +679,9 @@ class ClueGameGUI:
                              f"with the {data['weapon']} in the {data['room']}.")
             if data["suggesterId"] == self.my_id:
                 self.awaiting_disproof = False
+
+        elif message_type == "CHAT_MESSAGE":
+            self.receive_chat_message(data)
 
         elif message_type == "ERROR":
             self.log_message(f"Server error: {data['message']}")
@@ -664,6 +756,18 @@ class ClueGameGUI:
                     target = self.SECRET_PASSAGES[space_name]
                     passage.bind("<Button-1>", lambda event, name=target: self.on_space_click(name))
 
+    def create_elimination_room(self):
+        elimination_frame = tk.LabelFrame(self.board_frame,
+                                          text="Elimination Room",
+                                          bg="#2d3748", fg="white",
+                                          font=("Arial", 10, "bold"))
+        elimination_frame.grid(row=5, column=0, columnspan=5,
+                               sticky="ew", padx=3, pady=8)
+        token_area = tk.Frame(elimination_frame, bg="#2d3748", height=35)
+        token_area.pack(fill="x", padx=5, pady=5)
+        token_area.pack_propagate(False)
+        self.board_tiles[rules.ELIMINATION_ROOM] = token_area
+
     def update_character_tokens(self):
         for space_name, token_area in self.board_tiles.items():
             for child in token_area.winfo_children():
@@ -677,7 +781,8 @@ class ClueGameGUI:
                                  highlightthickness=0)
                 pawn.pack(side="left", padx=2, pady=2)
                 pawn.create_rectangle(1, 1, 11, 11, fill=player["color"], outline="black")
-                pawn.bind("<Button-1>", lambda event, name=loc: self.on_space_click(name))
+                if loc != rules.ELIMINATION_ROOM:
+                    pawn.bind("<Button-1>", lambda event, name=loc: self.on_space_click(name))
 
     def create_notepad(self):
         suspects = rules.SUSPECTS

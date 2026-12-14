@@ -64,6 +64,13 @@ class Game:
     def active_players(self):
         return [player for player in self.players if not player.eliminated]
 
+    def eliminate_player(self, player):
+        old_location = player.location
+        player.eliminated = True
+        player.location = rules.ELIMINATION_ROOM
+        player.moved_by_suggestion = False
+        return old_location, player.location
+
     def occupied_hallways(self, exclude_player=None):
         # only players' pawns block hallways; unplayed characters never do
         return {
@@ -122,8 +129,9 @@ class Game:
         # Move the suggested character into the current room, whether or not anyone plays them.
         for other in self.players:
             if other.character == suspect:
-                other.location = room
-                other.moved_by_suggestion = True
+                if not other.eliminated:
+                    other.location = room
+                    other.moved_by_suggestion = True
                 break
         else:
             self.unplayed_locations[suspect] = room
