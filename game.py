@@ -75,7 +75,7 @@ class Game:
         player.eliminated = True
         if player.location in rules.HALLWAYS:
             for space in rules.ADJACENCY[player.location]:
-                if space in rule.ROOMS:
+                if space in rules.ROOMS:
                     player.location = space
                     break
         player.moved_by_suggestion = False
