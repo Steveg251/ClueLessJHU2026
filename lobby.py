@@ -9,7 +9,7 @@ from tkinter import ttk
 
 import rules
 from network_client import NetworkClient
-from board import ClueGameGUI
+from board_v2 import ClueGameGUI
 
 HOST_CHARACTER = "Miss Scarlet"  # the server always gives the host Miss Scarlet
 

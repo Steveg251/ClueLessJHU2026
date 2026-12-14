@@ -117,8 +117,14 @@ class ClueGameGUI:
         self.rooms = self.build_rooms()
 
         # Turn state
+        # (mirrors the server's per-turn rules so only legal actions are offered)
         self.game_over = False
         self.has_moved = False
+        self.has_suggested = False
+        self.started_in_hallway = False
+        self.moved_by_suggestion = False  # pulled into a room by another player's suggestion
+        self.awaiting_disproof = False    # my suggestion is still being disproved
+        self.disconnected = False         # lost the connection to the server
         self.reachable = set()
 
         # --- COLUMN 0: ACTIVE PLAYERS & STATUS LOG ---
@@ -166,6 +172,7 @@ class ClueGameGUI:
         self.log_message(f"Game started! You are {me['character']}.")
         self.log_message("Your cards: " + (", ".join(self.my_cards) or "none"))
         # the server's TURN_STARTED message (sent right after GAME_STARTED) begins the first turn
+        self.refresh_actions()
 
     # --- PLAYER HELPERS ---
     def find_player(self, player_id):
@@ -292,12 +299,77 @@ class ClueGameGUI:
         self.end_btn = ttk.Button(self.actions_frame, text="⏭ End Turn", command=self.end_turn)
         self.end_btn.grid(row=1, column=0, columnspan=2, sticky="ew", pady=2)
 
+        # explains what's (not) available when buttons are hidden
+        self.actions_status = ttk.Label(self.actions_frame, foreground="#4a5568",
+                                        wraplength=260, justify="left")
+        self.actions_status.grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+    def available_actions(self):
+        """The turn actions this player may take right now: a subset of
+        {"move", "suggest", "accuse", "end"}. Mirrors rules.py on the server."""
+        if (self.game_over or self.disconnected or self.am_eliminated()
+                or not self.is_my_turn() or self.awaiting_disproof):
+            return set()
+        me = self.find_player(self.my_id)
+        actions = {"accuse"}
+        if not self.has_moved and self.legal_moves(me):
+            actions.add("move")
+        if (me["location"] in self.rooms and not self.has_suggested
+                and (self.has_moved or self.moved_by_suggestion)):
+            actions.add("suggest")
+        # a player who starts in a hallway must move into a room and suggest there
+        if not self.started_in_hallway or (self.has_moved and self.has_suggested):
+            actions.add("end")
+        return actions
+
+    def refresh_actions(self):
+        """Show only the buttons (and green move outlines) usable right now."""
+        actions = self.available_actions()
+        for action, button in (("suggest", self.suggestion_btn),
+                               ("accuse", self.accusation_btn),
+                               ("end", self.end_btn)):
+            if action in actions:
+                button.grid()
+            else:
+                button.grid_remove()
+
+        if "move" in actions:
+            self.reachable = self.legal_moves(self.find_player(self.my_id))
+        else:
+            self.reachable = set()
+        self.set_highlights(self.reachable)
+
+        if self.game_over:
+            status = "The game is over."
+        elif self.disconnected:
+            status = "Connection lost. You can no longer take turns."
+        elif self.am_eliminated():
+            status = "You have been eliminated. You can still disprove suggestions."
+        elif not self.is_my_turn():
+            player = self.current_player()
+            status = f"Waiting for {player['name']} ({player['character']}) to take their turn."
+        elif self.awaiting_disproof:
+            status = "Waiting for your suggestion to be disproved..."
+        elif "move" in actions:
+            status = "Click a green-outlined space to move."
+        elif "end" not in actions:
+            status = "Make a suggestion before ending your turn."
+        else:
+            status = ""
+        self.actions_status.config(text=status)
+
     def disable_turn_controls(self):
         """An eliminated player keeps watching (and disproving) but can't take turns."""
-        for button in (self.suggestion_btn, self.accusation_btn, self.end_btn):
-            button.state(["disabled"])
-        self.reachable = set()
-        self.set_highlights(set())
+        self.refresh_actions()
+
+    def connection_lost(self):
+        """Called by the lobby when the connection to the server drops."""
+        if self.game_over:
+            return
+        self.disconnected = True
+        self.refresh_actions()
+        self.log_message("Connection lost. You can no longer take turns.")
+        messagebox.showwarning("Connection lost", "You have lost connection to the server.")
 
     # --- TURN & MOVEMENT HELPERS ---
     def legal_moves(self, player):
@@ -315,17 +387,18 @@ class ClueGameGUI:
     def start_turn(self):
         player = self.current_player()
         self.has_moved = False
+        self.has_suggested = False
+        self.awaiting_disproof = False
+        self.started_in_hallway = player["location"] not in self.rooms
 
         if not self.is_my_turn():
-            self.reachable = set()
-            self.set_highlights(set())
             self.log_message(f"It is {player['name']}'s ({player['character']}) turn.")
+            self.refresh_actions()
             return
 
-        self.reachable = self.legal_moves(player)
-        self.set_highlights(self.reachable)
+        self.refresh_actions()
         if self.reachable:
-            self.log_message("Your turn! Click a green-outlined space to move, or End Turn to stay put.")
+            self.log_message("Your turn! Click a green-outlined space to move.")
         else:
             self.log_message("Your turn! You are boxed in and can't move.")
 
@@ -333,9 +406,11 @@ class ClueGameGUI:
     def end_turn(self):
         if not self.can_act():
             return
+        self.client.send("END_TURN")
+        for button in (self.suggestion_btn, self.accusation_btn, self.end_btn):
+            button.grid_remove()
         self.reachable = set()
         self.set_highlights(set())
-        self.client.send("END_TURN")
 
     def action_make_suggestion(self):
         if not self.can_act():
@@ -375,8 +450,8 @@ class ClueGameGUI:
             self.log_message(f"{space_name} isn't a legal move from {active_player['location']}.")
             return
 
-        # the pawn moves on every board (including this one) when the server announces the move
-        self.has_moved = True
+        # the pawn moves on every board (including this one) when the server announces the move;
+        # has_moved is set then, so a rejected move leaves the move options available
         self.reachable = set()
         self.set_highlights(set())
         self.client.send("MOVE_REQUEST", destination=space_name)
@@ -403,6 +478,11 @@ class ClueGameGUI:
         return f"{player['name']} ({player['character']})"
 
     def handle_message(self, message):
+        self.process_message(message)
+        # any message can change what this player may do (turn, locations, disproofs, errors)
+        self.refresh_actions()
+
+    def process_message(self, message):
         message_type = message["type"]
         data = message["data"]
 
@@ -415,8 +495,19 @@ class ClueGameGUI:
 
             if data["event"] == "CHARACTER_MOVED":
                 self.log_message(f"{who} moved from {data['from']} to {data['to']}.")
+                if player["id"] == self.my_id:
+                    self.has_moved = True
+                    self.moved_by_suggestion = False
 
             elif data["event"] == "SUGGESTION":
+                me = self.find_player(self.my_id)
+                if player["id"] == self.my_id:
+                    self.has_suggested = True
+                    self.awaiting_disproof = True
+                    self.moved_by_suggestion = False
+                elif data["suspect"] == me["character"]:
+                    # pulled into the room: may suggest there on my next turn
+                    self.moved_by_suggestion = True
                 self.log_message(f"{who} suggests {data['suspect']} with the "
                                  f"{data['weapon']} in the {data['room']}.")
 
@@ -425,6 +516,9 @@ class ClueGameGUI:
             self.start_turn()
 
         elif message_type == "TURN_ENDED":
+            if data["playerId"] == self.my_id:
+                # the chance to suggest after being pulled into a room lasts one turn
+                self.moved_by_suggestion = False
             player = self.find_player(data["playerId"])
             if player is not None:
                 self.log_message(f"{self.describe(player)} ended their turn.")
@@ -486,12 +580,16 @@ class ClueGameGUI:
             suggester_text = f"{self.describe(suggester)}'s" if suggester else "the"
             disprover_text = self.describe(disprover) if disprover else data["disproverName"]
             self.log_message(f"{disprover_text} disproved {suggester_text} suggestion.")
+            if data["suggesterId"] == self.my_id:
+                self.awaiting_disproof = False
 
         elif message_type == "SUGGESTION_NOT_DISPROVED":
             suggester = self.find_player(data["suggesterId"])
             who = f"{self.describe(suggester)}'s" if suggester else "the"
             self.log_message(f"Nobody could disprove {who} suggestion of {data['suspect']} "
                              f"with the {data['weapon']} in the {data['room']}.")
+            if data["suggesterId"] == self.my_id:
+                self.awaiting_disproof = False
 
         elif message_type == "ERROR":
             self.log_message(f"Server error: {data['message']}")
@@ -627,15 +725,25 @@ class ClueGameGUI:
                 self.notepad_vars[item] = var
                 chk = ttk.Checkbutton(scrollable_frame, text=item, variable=var)
                 chk.grid(row=current_row, column=0, sticky="w", padx=10, pady=1)
-                # Add a radio button for the user's pick
+                # Add a radio button for the user's pick; clicking it again clears the pick
                 pick_var = self.picks[title]
                 rdo = ttk.Radiobutton(scrollable_frame, text=item, variable=pick_var, value=item)
                 rdo.grid(row=current_row, column=1, sticky="w", padx=10, pady=1)
+                rdo.bind("<Button-1>", lambda event, t=title, i=item: self.toggle_pick(t, i))
                 current_row += 1
 
         add_section("Suspects", suspects)
         add_section("Weapons", weapons)
         add_section("Rooms", rooms)
+
+    def toggle_pick(self, category, item):
+        """Clicking the pick that is already selected unselects it. Returns "break"
+        then, so the radio button's own click handling doesn't select it again."""
+        pick_var = self.picks[category]
+        if pick_var.get() == item:
+            pick_var.set("")
+            return "break"
+        return None
 
     def create_hand_panel(self):
         for widget in self.hand_frame.winfo_children():
