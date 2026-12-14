@@ -146,7 +146,6 @@ class ClueGameGUI:
         self.board_frame = ttk.LabelFrame(root, text=" Tudor Mansion Board ", padding=10) # Game board panel
         self.board_frame.grid(row=0, column=1, sticky="nsew", padx=10, pady=10)
         self.create_board()
-        self.create_elimination_room()
 
         # --- COLUMN 2: DETECTIVE NOTEPAD & ACTION BUTTONS ---
         self.right_frame = ttk.Frame(root, padding=10)
@@ -756,18 +755,6 @@ class ClueGameGUI:
                     target = self.SECRET_PASSAGES[space_name]
                     passage.bind("<Button-1>", lambda event, name=target: self.on_space_click(name))
 
-    def create_elimination_room(self):
-        elimination_frame = tk.LabelFrame(self.board_frame,
-                                          text="Elimination Room",
-                                          bg="#2d3748", fg="white",
-                                          font=("Arial", 10, "bold"))
-        elimination_frame.grid(row=5, column=0, columnspan=5,
-                               sticky="ew", padx=3, pady=8)
-        token_area = tk.Frame(elimination_frame, bg="#2d3748", height=35)
-        token_area.pack(fill="x", padx=5, pady=5)
-        token_area.pack_propagate(False)
-        self.board_tiles[rules.ELIMINATION_ROOM] = token_area
-
     def update_character_tokens(self):
         for space_name, token_area in self.board_tiles.items():
             for child in token_area.winfo_children():
@@ -781,8 +768,7 @@ class ClueGameGUI:
                                  highlightthickness=0)
                 pawn.pack(side="left", padx=2, pady=2)
                 pawn.create_rectangle(1, 1, 11, 11, fill=player["color"], outline="black")
-                if loc != rules.ELIMINATION_ROOM:
-                    pawn.bind("<Button-1>", lambda event, name=loc: self.on_space_click(name))
+                pawn.bind("<Button-1>", lambda event, name=loc: self.on_space_click(name))
 
     def create_notepad(self):
         suspects = rules.SUSPECTS
