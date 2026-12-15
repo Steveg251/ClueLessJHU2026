@@ -35,6 +35,12 @@ class Game:
         return any(player.character == character for player in self.players)
 
     def initialize(self):
+        ordered_list = []
+        for character in rules.CHARACTERS:
+            for player in self.players:
+                if player.character == character:
+                    ordered_list.append(player)
+        self.players = ordered_list
         player_ids = [player.player_id for player in self.players]
         self.case_file, hands = rules.deal(player_ids)
 
@@ -67,7 +73,11 @@ class Game:
     def eliminate_player(self, player):
         old_location = player.location
         player.eliminated = True
-        player.location = rules.ELIMINATION_ROOM
+        if player.location in rules.HALLWAYS:
+            for space in rules.ADJACENCY[player.location]:
+                if space in rules.ROOMS:
+                    player.location = space
+                    break
         player.moved_by_suggestion = False
         return old_location, player.location
 
@@ -129,9 +139,8 @@ class Game:
         # Move the suggested character into the current room, whether or not anyone plays them.
         for other in self.players:
             if other.character == suspect:
-                if not other.eliminated:
-                    other.location = room
-                    other.moved_by_suggestion = True
+                other.location = room
+                other.moved_by_suggestion = True
                 break
         else:
             self.unplayed_locations[suspect] = room
