@@ -210,6 +210,11 @@ async def start_disproof(suggester, suspect, weapon, room):
         })
         return
 
+    #This is for a disconnected player
+    if not disprover.connected:
+        await finish_disproof(disprover, cards[0])
+        return
+
     # only the disprover learns which of their cards match; they choose one to show
     await send_to(disprover.player_id, "DISPROVE_REQUEST", {
         "suggesterId": suggester.player_id,
@@ -220,23 +225,11 @@ async def start_disproof(suggester, suspect, weapon, room):
         "cards": cards,
     })
 
-
-async def disprove_response(player_id, data):
-    player = game.get_player(player_id)
-    if not player:
-        return
-
-    card = data.get("card")
-    error = game.disprove_error(player, card)
-    if error:
-        await send_error(player_id, error)
-        return
-
+async def finish_disproof(player, card):
     pending = game.pending_disproof
     game.pending_disproof = None
     suggester = game.get_player(pending["suggester_id"])
 
-    # the card itself goes only to the suggester
     await send_to(suggester.player_id, "CARD_SHOWN", {
         "card": card,
         "disproverId": player.player_id,
@@ -251,6 +244,23 @@ async def disprove_response(player_id, data):
         "room": pending["room"],
     })
 
+    #if the player whose turn it is has dropped
+    current = game.get_current_player()
+    if not current.connected and not game.over:
+        await pass_turn(current)
+
+async def disprove_response(player_id, data):
+    player = game.get_player(player_id)
+    if not player:
+        return
+
+    card = data.get("card")
+    error = game.disprove_error(player, card)
+    if error:
+        await send_error(player_id, error)
+        return
+
+    await finish_disproof(player, card)
 
 async def accusation(player_id, data):
     player = game.get_player(player_id)
@@ -281,7 +291,9 @@ async def accusation(player_id, data):
         "from": old_location,
         "to": new_location,
     })
-    # Keep the case file secret until GAME_WON, including from eliminated players.
+    
+    # So the eliminated player can see the case file via private message
+    await send_to(player_id, "CASE_FILE", {"caseFile": game.case_file})
 
     # if everyone else is out, the last player left wins by default
     remaining = game.active_players()
@@ -446,7 +458,6 @@ async def process_message(websocket, raw_message):
     else:
         await send_error(player_id, f"Unknown message: {message_type}")
 
-
 async def handle_client(websocket):
     print("[SERVER] Client connected.")
     try:
@@ -462,7 +473,23 @@ async def handle_client(websocket):
                 print(f"[SERVER] {player.name} disconnected.")
                 if not game.started:
                     await leave_lobby(player)
+                else:
+                    await handle_disconnect(player) #added in for disconnects
 
+#adding in handler for disconnecting players
+async def handle_disconnect(player):
+    player.connected = False
+    await broadcast("PLAYER_DISCONNECTED", {"playerId": player.player_id, "name": player.name})
+    if game.over:
+        return
+    #if the disconnected player was being asked to disprove a suggestion, handle that case
+    pending = game.pending_disproof
+    if pending and pending["disprover_id"] == player.player_id:
+        # cancel the pending disproof request
+        await finish_disproof(player, pending["cards"][0])
+    #if it was their turn, end it
+    if game.get_current_player() is player and not player.eliminated:
+        await pass_turn(player)
 
 async def leave_lobby(player):
     """Before the game starts, a player who disconnects gives up their slot and character."""
