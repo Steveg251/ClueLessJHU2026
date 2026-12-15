@@ -15,7 +15,7 @@ except Exception:  # no Tk or no display
     HAVE_DISPLAY = False
 
 if HAVE_DISPLAY:
-    import board_v2
+    import board
 
 
 class FakeClient:
@@ -31,7 +31,7 @@ class BoardActionTests(unittest.TestCase):
     """Ann (Scarlet, id 1), Bob (Mustard, id 2), Cat (White, id 3)."""
 
     def setUp(self):
-        patcher = mock.patch.object(board_v2, "messagebox")
+        patcher = mock.patch.object(board, "messagebox")
         self.messagebox = patcher.start()
         self.messagebox.askyesno.return_value = False
         self.addCleanup(patcher.stop)
@@ -48,7 +48,7 @@ class BoardActionTests(unittest.TestCase):
             root = tk.Tk()
             root.withdraw()
             self.addCleanup(root.destroy)
-            self.boards[player.player_id] = board_v2.ClueGameGUI(
+            self.boards[player.player_id] = board.ClueGameGUI(
                 root, FakeClient(), self.game.public_state(), player.player_id, player.cards)
         self.broadcast("TURN_STARTED", playerId=1, name="Ann")
 

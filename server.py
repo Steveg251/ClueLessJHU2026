@@ -283,11 +283,15 @@ async def accusation(player_id, data):
         await end_game(player, "accusation")
         return
 
-    player.eliminated = True
+    old_location, new_location = game.eliminate_player(player)
     await broadcast("PLAYER_ELIMINATED", {
         "playerId": player_id,
         "name": player.name,
+        "state": game.public_state(),
+        "from": old_location,
+        "to": new_location,
     })
+    
     # So the eliminated player can see the case file via private message
     await send_to(player_id, "CASE_FILE", {"caseFile": game.case_file})
 
@@ -344,6 +348,55 @@ async def pass_turn(player):
         })
 
 
+async def chat_message(player_id, data):
+    sender = game.get_player(player_id)
+    if sender is None:
+        return
+    if not game.started:
+        await send_error(player_id, "The game has not started.")
+        return
+
+    text = data.get("text", "")
+    recipient_id = data.get("recipientId")
+    if not isinstance(text, str) or not text.strip():
+        await send_error(player_id, "Message cannot be empty.")
+        return
+    text = text.strip()
+    if len(text) > 500:
+        await send_error(player_id, "Message cannot exceed 500 characters.")
+        return
+    if recipient_id is not None and type(recipient_id) is not int:
+        await send_error(player_id, "Invalid recipient.")
+        return
+
+    payload = {
+        "senderId": sender.player_id,
+        "senderName": sender.name,
+        "senderCharacter": sender.character,
+        "recipientId": recipient_id,
+        "text": text,
+        "private": recipient_id is not None,
+    }
+    if recipient_id is None:
+        await broadcast("CHAT_MESSAGE", payload)
+        return
+
+    recipient = game.get_player(recipient_id)
+    if recipient is None:
+        await send_error(player_id, "Recipient not found.")
+        return
+    if recipient_id == player_id:
+        await send_error(player_id, "Cannot message yourself.")
+        return
+    if recipient_id not in connections.values():
+        await send_error(player_id, "Recipient is disconnected.")
+        return
+
+    payload["recipientName"] = recipient.name
+    await send_to(recipient_id, "CHAT_MESSAGE", payload)
+    await send_to(player_id, "CHAT_MESSAGE", payload)
+
+
 async def process_message(websocket, raw_message):
     try:
         message = parse_message(raw_message)
@@ -384,7 +437,9 @@ async def process_message(websocket, raw_message):
             await send_error(player_id, "You have been eliminated. You can still disprove suggestions.")
             return
 
-    if message_type == "SELECT_CHARACTER":
+    if message_type == "CHAT_MESSAGE":
+        await chat_message(player_id, data)
+    elif message_type == "SELECT_CHARACTER":
         await select_character(player_id, data)
     elif message_type == "START_GAME":
         await start_game(player_id)
@@ -402,7 +457,6 @@ async def process_message(websocket, raw_message):
         await send_to(player_id, "GAME_STATE", game.public_state())
     else:
         await send_error(player_id, f"Unknown message: {message_type}")
-
 
 async def handle_client(websocket):
     print("[SERVER] Client connected.")
@@ -436,7 +490,6 @@ async def handle_disconnect(player):
     #if it was their turn, end it
     if game.get_current_player() is player and not player.eliminated:
         await pass_turn(player)
-    
 
 async def leave_lobby(player):
     """Before the game starts, a player who disconnects gives up their slot and character."""

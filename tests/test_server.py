@@ -3,7 +3,7 @@ import json
 import unittest
 
 from tests import support  # noqa: F401
-import server_v2 as server
+import server as server
 from game import Game
 from messages import make_message
 
