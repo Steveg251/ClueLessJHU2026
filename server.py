@@ -295,18 +295,30 @@ async def accusation(player_id, data):
     # So the eliminated player can see the case file via private message
     await send_to(player_id, "CASE_FILE", {"caseFile": game.case_file})
 
-    # if everyone else is out, the last player left wins by default
-    remaining = game.active_players()
-    if len(remaining) == 1:
-        await end_game(remaining[0], "last_player")
+    # if everyone else is out (eliminated or disconnected), the last player left wins
+    if await end_if_one_player_left():
         return
 
     # an eliminated player can't finish their turn, so it passes straight on
     await pass_turn(player)
 
 
+async def end_if_one_player_left():
+    """End the game once at most one player is still connected and not eliminated.
+    Returns True if the game ended."""
+    remaining = game.remaining_players()
+    if len(remaining) > 1:
+        return False
+    if remaining:
+        await end_game(remaining[0], "last_player")
+    else:
+        game.over = True  # nobody left to win
+    return True
+
+
 async def end_game(winner, reason):
-    """reason is "accusation" (solved the case) or "last_player" (everyone else eliminated).
+    """reason is "accusation" (solved the case) or "last_player" (everyone else eliminated
+    or disconnected).
     The game is over, so the case file is revealed to everyone."""
     game.over = True
     await broadcast("GAME_WON", {
@@ -478,17 +490,33 @@ async def handle_client(websocket):
 
 #adding in handler for disconnecting players
 async def handle_disconnect(player):
-    player.connected = False
-    await broadcast("PLAYER_DISCONNECTED", {"playerId": player.player_id, "name": player.name})
+    """During a game, a disconnected player is no longer a player: their turns are
+    skipped and their pawn leaves its hallway, but their cards still disprove
+    suggestions (the server shows one for them)."""
+    old_location, new_location = game.disconnect_player(player)
+    await broadcast("PLAYER_DISCONNECTED", {
+        "playerId": player.player_id,
+        "name": player.name,
+        "from": old_location,
+        "to": new_location,
+        "state": game.public_state(),
+    })
     if game.over:
         return
-    #if the disconnected player was being asked to disprove a suggestion, handle that case
+
+    # only one connected player left: they win
+    if await end_if_one_player_left():
+        return
+
     pending = game.pending_disproof
     if pending and pending["disprover_id"] == player.player_id:
-        # cancel the pending disproof request
+        # show a matching card for them; this also passes the turn on if needed
         await finish_disproof(player, pending["cards"][0])
-    #if it was their turn, end it
-    if game.get_current_player() is player and not player.eliminated:
+        return
+
+    # if it was their turn, end it (if their suggestion is still being disproved,
+    # finish_disproof passes the turn once a card has been shown)
+    if game.get_current_player() is player and not player.eliminated and not pending:
         await pass_turn(player)
 
 async def leave_lobby(player):

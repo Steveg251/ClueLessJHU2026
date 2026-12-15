@@ -70,9 +70,15 @@ class Game:
     def active_players(self):
         return [player for player in self.players if not player.eliminated]
 
-    def eliminate_player(self, player):
+    def remaining_players(self):
+        """Players still in the game: not eliminated and still connected."""
+        return [player for player in self.players
+                if not player.eliminated and player.connected]
+
+    def step_out_of_hallway(self, player):
+        """A pawn that no longer takes turns moves into a room next to its hallway,
+        so it doesn't block the hallway. Returns (old location, new location)."""
         old_location = player.location
-        player.eliminated = True
         if player.location in rules.HALLWAYS:
             for space in rules.ADJACENCY[player.location]:
                 if space in rules.ROOMS:
@@ -80,6 +86,16 @@ class Game:
                     break
         player.moved_by_suggestion = False
         return old_location, player.location
+
+    def eliminate_player(self, player):
+        player.eliminated = True
+        return self.step_out_of_hallway(player)
+
+    def disconnect_player(self, player):
+        """A disconnected player stops being a player: no more turns, and their pawn
+        leaves its hallway. Their cards still disprove suggestions."""
+        player.connected = False
+        return self.step_out_of_hallway(player)
 
     def occupied_hallways(self, exclude_player=None):
         # only players' pawns block hallways; unplayed characters never do

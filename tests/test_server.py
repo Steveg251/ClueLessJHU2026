@@ -27,6 +27,13 @@ class FakeWebSocket:
     def clear(self):
         self.sent.clear()
 
+    def __aiter__(self):
+        # the client sends nothing more: handle_client sees the connection close
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
 
 class ServerTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

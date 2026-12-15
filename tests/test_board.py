@@ -219,6 +219,57 @@ class BoardActionTests(unittest.TestCase):
         self.assertEqual(board.client.sent, [])
         self.messagebox.showinfo.assert_called_once()
 
+    def disconnect(self, pid):
+        player = self.game.get_player(pid)
+        old, new = self.game.disconnect_player(player)
+        self.broadcast("PLAYER_DISCONNECTED", playerId=pid, name=player.name,
+                       **{"from": old}, to=new, state=self.game.public_state())
+
+    def test_disconnected_player_is_greyed_out(self):
+        self.disconnect(2)
+        for board in self.boards.values():
+            bob = board.find_player(2)
+            self.assertFalse(bob["connected"])
+            self.assertEqual(bob["name_widget"].cget("text"), "Bob: Col. Mustard (disconnected)")
+            self.assertEqual(bob["name_widget"].cget("fg"), "#a0aec0")
+            # Bob's pawn left Hallway 5 for the Lounge
+            self.assertEqual(bob["location"], "Lounge")
+        log = self.boards[1].log_text.get("1.0", "end")
+        self.assertIn("has disconnected", log)
+        self.assertIn("moved out of Hallway 5 to Lounge", log)
+
+    def test_disconnected_player_leaves_chat_recipients(self):
+        board = self.boards[1]
+        board.chat_recipient.set("Bob (Col. Mustard)")
+        self.disconnect(2)
+        self.assertNotIn(2, board.chat_recipients.values())
+        self.assertEqual(board.chat_recipient.get(), "Everyone")
+        self.assertNotIn("Bob (Col. Mustard)", board.chat_recipient.cget("values"))
+        self.assertIn("Cat (Mrs. White)", board.chat_recipient.cget("values"))
+
+    def test_state_with_disconnected_player_greys_them_out(self):
+        self.game.disconnect_player(self.game.get_player(3))
+        self.broadcast("GAME_UPDATE", event="CHARACTER_MOVED", playerId=1, character="Miss Scarlet",
+                       **{"from": "Hallway 2"}, to="Hallway 2", state=self.game.public_state())
+        self.assertIn("(disconnected)", self.boards[1].find_player(3)["name_widget"].cget("text"))
+
+    def test_board_opened_with_a_disconnected_player(self):
+        self.game.get_player(3).connected = False
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        late = board.ClueGameGUI(root, FakeClient(), self.game.public_state(), 1, [])
+        self.assertIn("(disconnected)", late.find_player(3)["name_widget"].cget("text"))
+        self.assertNotIn(3, late.chat_recipients.values())
+
+    def test_last_connected_player_wins_message(self):
+        self.broadcast("GAME_WON", playerId=1, name="Ann", reason="last_player",
+                       caseFile=self.game.case_file)
+        self.assertIn("Ann (Miss Scarlet) is the last player left and wins!",
+                      self.boards[1].log_text.get("1.0", "end"))
+        for pid in (1, 2, 3):
+            self.assertEqual(self.shown(pid), set())
+
     def test_own_cards_are_ticked_in_notebook(self):
         board = self.boards[1]
         for card in self.game.get_player(1).cards:

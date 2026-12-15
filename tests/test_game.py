@@ -230,6 +230,23 @@ class TurnTests(unittest.TestCase):
         self.game.next_turn()
         self.assertFalse(green.moved_by_suggestion)
 
+    def test_remaining_players_excludes_eliminated_and_disconnected(self):
+        self.players[0].eliminated = True
+        self.players[1].connected = False
+        self.assertEqual(self.game.remaining_players(), self.players[2:])
+
+    def test_disconnect_player_leaves_hallway(self):
+        mustard = self.players[1]  # starts in Hallway 5, between the Lounge and Dining Room
+        old, new = self.game.disconnect_player(mustard)
+        self.assertEqual((old, new), ("Hallway 5", "Lounge"))
+        self.assertFalse(mustard.connected)
+        self.assertNotIn("Hallway 5", self.game.occupied_hallways())
+
+    def test_disconnect_player_in_room_stays_put(self):
+        mustard = self.players[1]
+        mustard.location = "Kitchen"
+        self.assertEqual(self.game.disconnect_player(mustard), ("Kitchen", "Kitchen"))
+
     def test_active_players(self):
         self.players[0].eliminated = True
         self.assertEqual(self.game.active_players(), self.players[1:])

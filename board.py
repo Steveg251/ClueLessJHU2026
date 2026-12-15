@@ -87,6 +87,7 @@ class ClueGameGUI:
                 "color": CHARACTER_COLORS.get(player["character"], "#a0aec0"),
                 "location": player["location"],
                 "active": not player["eliminated"],
+                "connected": player.get("connected", True),
             })
         # characters nobody plays: still drawn on the board, moved only by suggestions
         self.unplayed = [
@@ -230,6 +231,9 @@ class ClueGameGUI:
             player["loc_widget"] = tk.Label(details_frame, text=f"Location: {player['location']}",
                                             font=("Arial", 8), fg="#4a5568", bg="#f7fafc", anchor="w")
             player["loc_widget"].pack(fill="x")
+            player["card_widgets"] = (p_card, canvas, details_frame)
+            if not player["connected"]:
+                self.show_disconnected(player)
 
         for token in self.unplayed:
             p_card = tk.Frame(self.players_frame, bd=1, relief="groove", bg="#edf2f7")
@@ -330,7 +334,7 @@ class ClueGameGUI:
         ttk.Label(recipient_frame, text="Send to:").pack(side="left", padx=5)
         self.chat_recipients = {"Everyone": None}
         for player in self.players_data:
-            if player["id"] != self.my_id:
+            if player["id"] != self.my_id and player["connected"]:
                 label = f"{player['name']} ({player['character']})"
                 self.chat_recipients[label] = player["id"]
         self.chat_recipient = ttk.Combobox(recipient_frame,
@@ -553,11 +557,34 @@ class ClueGameGUI:
             if info["eliminated"] and player["active"]:
                 player["active"] = False
                 player["name_widget"].config(fg="#a0aec0")
+            if info.get("connected") is False and player["connected"]:
+                self.mark_disconnected(player)
         locations = {info["character"]: info["location"] for info in state["characters"]}
         for token in self.unplayed:
             token["location"] = locations.get(token["character"], token["location"])
             token["loc_widget"].config(text=f"Location: {token['location']}")
         self.update_character_tokens()
+
+    def mark_disconnected(self, player):
+        """A disconnected player is no longer a player: grey them out and drop them
+        from the chat recipients."""
+        player["connected"] = False
+        self.show_disconnected(player)
+        if hasattr(self, "chat_recipients"):
+            for label, pid in list(self.chat_recipients.items()):
+                if pid == player["id"]:
+                    del self.chat_recipients[label]
+                    if self.chat_recipient.get() == label:
+                        self.chat_recipient.set("Everyone")
+            self.chat_recipient.config(values=list(self.chat_recipients))
+
+    def show_disconnected(self, player):
+        grey_bg = "#edf2f7"
+        for widget in player["card_widgets"]:
+            widget.config(bg=grey_bg)
+        player["name_widget"].config(text=f"{player['name']}: {player['character']} (disconnected)",
+                                     fg="#a0aec0", bg=grey_bg)
+        player["loc_widget"].config(fg="#a0aec0", bg=grey_bg)
 
     def describe(self, player):
         return f"{player['name']} ({player['character']})"
@@ -626,7 +653,14 @@ class ClueGameGUI:
         elif message_type == "PLAYER_DISCONNECTED":
             player = self.find_player(data["playerId"])
             if player is not None:
-                self.log_message(f"⚠️ {self.describe(player)} has disconnected. Their turns will be skipped.")
+                self.mark_disconnected(player)
+                if "state" in data:
+                    self.apply_state(data["state"])
+                self.log_message(f"⚠️ {self.describe(player)} has disconnected. Their turns will be "
+                                 "skipped, but their cards can still disprove suggestions.")
+                if data.get("from") and data.get("to") and data["from"] != data["to"]:
+                    self.log_message(f"{self.describe(player)} was moved out of {data['from']} "
+                                     f"to {data['to']}.")
                 
         elif message_type == "GAME_WON":
             player = self.find_player(data["playerId"])

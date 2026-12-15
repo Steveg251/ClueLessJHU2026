@@ -26,4 +26,5 @@ class Player:
             "character": self.character,
             "location": self.location,
             "eliminated": self.eliminated,
+            "connected": self.connected,
         }

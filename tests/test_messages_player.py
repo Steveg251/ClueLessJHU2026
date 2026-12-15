@@ -65,7 +65,7 @@ class PlayerTests(unittest.TestCase):
         player.cards = ["Rope"]
         self.assertEqual(player.public_data(), {
             "playerId": 1, "name": "Ann", "character": "Mr. Green",
-            "location": "Hall", "eliminated": False,
+            "location": "Hall", "eliminated": False, "connected": True,
         })
 
 
