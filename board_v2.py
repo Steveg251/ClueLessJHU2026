@@ -624,6 +624,11 @@ class ClueGameGUI:
                 self.log_message("You can no longer move, suggest or accuse, "
                                  "but you must still disprove other players' suggestions.")
 
+        elif message_type == "PLAYER_DISCONNECTED":
+            player = self.find_player(data["playerId"])
+            if player is not None:
+                self.log_message(f"⚠️ {self.describe(player)} has disconnected. Their turns will be skipped.")
+                
         elif message_type == "GAME_WON":
             player = self.find_player(data["playerId"])
             who = self.describe(player) if player else data["name"]
